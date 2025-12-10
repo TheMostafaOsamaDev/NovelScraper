@@ -4,6 +4,7 @@ using NovelScraper.Application.FileSystem;
 using NovelScraper.Application.FileSystemUseCases;
 using NovelScraper.Application.Services;
 using NovelScraper.Application.UserSettingsUseCases;
+using NovelScraper.Application.FontUseCases;
 using NovelScraper.Domain.Entities;
 using NovelScraper.Domain.Entities.Novel;
 using NovelScraper.Domain.Enums.Entities.Website;
@@ -15,6 +16,8 @@ using NovelScraper.Infrastructure.Generators;
 using NovelScraper.Infrastructure.Interfaces;
 using NovelScraper.Infrastructure.Services;
 using NovelScraper.Infrastructure.Websites;
+using NovelScraper.Domain.Entities.Fonts;
+using System.IO;
 
 var servicesCollection = new ServiceCollection();
 
@@ -29,6 +32,11 @@ servicesCollection.AddSingleton<IEpubCoverService, EpubCoverService>();
 servicesCollection.AddSingleton<NovelFolderScanner>();
 servicesCollection.AddSingleton<NovelCoversUpdater>();
 servicesCollection.AddSingleton<NovelsCoverUpdateOrchestrator>();
+
+// Font Update Services
+servicesCollection.AddSingleton<IEpubFontService, EpubFontService>();
+servicesCollection.AddSingleton<NovelFontsUpdater>();
+servicesCollection.AddSingleton<NovelsFontUpdateOrchestrator>();
 
 // Browser
 servicesCollection.AddSingleton<IBrowserInfrastructure, PlaywrightBrowserService>();
@@ -49,19 +57,20 @@ while (true)
     Console.WriteLine("\n=== NovelScraper Menu ===");
     Console.WriteLine("1. Download Novels");
     Console.WriteLine("2. Update Downloaded Novels Covers");
-    Console.WriteLine("3. User Settings");
-    Console.WriteLine("4. Exit");
+    Console.WriteLine("3. Change Novel Fonts");
+    Console.WriteLine("4. User Settings");
+    Console.WriteLine("5. Exit");
     Console.Write("\nSelect an option: ");
     
     var menuChoice = Console.ReadLine();
     
-    if (menuChoice == "4")
+    if (menuChoice == "5")
     {
         Console.WriteLine("Goodbye!");
         break;
     }
     
-    if (menuChoice == "3")
+    if (menuChoice == "4")
     {
         Logger.LogSeparator();
         Console.WriteLine("User Settings:");
@@ -74,6 +83,94 @@ while (true)
         {
             userSettingsManager.ChangeNovelsPath();
         }
+        continue;
+    }
+    
+    if (menuChoice == "3")
+    {
+        Console.WriteLine("\n=== Change Novel Fonts ===");
+        Console.WriteLine($"Novels Directory: {settings.NovelsPath}");
+
+        if (!InputManager.IsItYes("Is this the correct folder?"))
+        {
+            Console.WriteLine("Please update the novels path in User Settings first.");
+            continue;
+        }
+
+        var fontOrchestrator = provider.GetRequiredService<NovelsFontUpdateOrchestrator>();
+        var novels = fontOrchestrator.GetNovelsWithIndices(settings);
+        if (novels.Count == 0)
+        {
+            Console.WriteLine("\n⚠️  No novels found in the directory.");
+            continue;
+        }
+
+        Console.WriteLine("\n=== Available Novels ===");
+        foreach (var kvp in novels)
+        {
+            Console.WriteLine($"{kvp.Key}. {Path.GetFileName(kvp.Value)}");
+        }
+
+        Console.Write("\nSelect a novel number (or 0 to cancel): ");
+        if (!int.TryParse(Console.ReadLine(), out var selectedIndex) || selectedIndex < 0 || selectedIndex > novels.Count)
+        {
+            Console.WriteLine("Invalid selection.");
+            continue;
+        }
+
+        if (selectedIndex == 0)
+        {
+            Console.WriteLine("Operation cancelled.");
+            continue;
+        }
+
+        var selectedNovelPath = novels[selectedIndex];
+        var fonts = BookFonts.GetAvailableFonts();
+        Console.WriteLine("\n=== Available Fonts ===");
+        for (var i = 0; i < fonts.Count; i++)
+        {
+            Console.WriteLine($"{i + 1}. {fonts[i].ClassName}");
+        }
+
+        Console.Write($"\nSelect a font number [1-{fonts.Count}]: ");
+        if (!int.TryParse(Console.ReadLine(), out var fontIndex) || fontIndex < 1 || fontIndex > fonts.Count)
+        {
+            Console.WriteLine("Invalid font selection.");
+            continue;
+        }
+
+        var selectedFont = fonts[fontIndex - 1];
+        Console.WriteLine($"\nChanging font to: {selectedFont.ClassName}");
+        if (!InputManager.IsItYes("Are you sure you want to proceed?"))
+        {
+            Console.WriteLine("Operation cancelled.");
+            continue;
+        }
+
+        var fontsUpdater = provider.GetRequiredService<NovelFontsUpdater>();
+        var report = fontsUpdater.UpdateFontsForNovel(selectedNovelPath, selectedFont.ClassName);
+
+        Console.WriteLine("\n=== Summary ===");
+        Console.WriteLine($"Novel: {report.NovelName}");
+        Console.WriteLine($"New Font: {report.NewFont}");
+
+        if (!report.HasVolumes)
+        {
+            Console.WriteLine("⚠️  No EPUB volumes detected");
+        }
+        else
+        {
+            Console.WriteLine($"✓ Total volumes updated: {report.UpdatedVolumes.Count}");
+            if (report.FailedVolumes.Count > 0)
+            {
+                Console.WriteLine($"✗ Failed volumes: {report.FailedVolumes.Count}");
+                foreach (var failed in report.FailedVolumes)
+                {
+                    Console.WriteLine($"  ✗ {failed}");
+                }
+            }
+        }
+
         continue;
     }
     
@@ -235,7 +332,7 @@ while (true)
     // Font selection
     var availableFonts = BookFonts.GetAvailableFonts();
     var defaultFont = BookFonts.GetDefaultFont();
-    BookFonts.Font selectedFont = defaultFont;
+    BookFonts.Font activeFont = defaultFont;
 
     while (true)
     {
@@ -256,8 +353,8 @@ while (true)
 
         if (int.TryParse(fontChoice, out int fontIndex) && fontIndex >= 1 && fontIndex <= availableFonts.Count)
         {
-            selectedFont = availableFonts[fontIndex - 1];
-            Console.WriteLine($"Using selected font: {selectedFont.ClassName}\n");
+            activeFont = availableFonts[fontIndex - 1];
+            Console.WriteLine($"Using selected font: {activeFont.ClassName}\n");
             break;
         }
 
@@ -282,13 +379,13 @@ while (true)
 
     // Configure scraping
     var savingPath = CreateNovelDirectoryUseCase.Execute(outputDirectory, novelTitle);
-    var configuration = new Configuration(novelTitle, savingPath, startingVolume, endVolume, selectedFont);
+    var configuration = new Configuration(novelTitle, savingPath, startingVolume, endVolume, activeFont);
 
     // Start scraping
     var volumes = await website.StartScrapingAsync(configuration);
 
     // Generate EPUB
-    var epubGenerator = new QuickEpubGenerator(savingPath, selectedFont);
+    var epubGenerator = new QuickEpubGenerator(savingPath, activeFont);
     epubGenerator.InsertVolumes(volumes.ToList());
 
     if (isSeparated)
